@@ -35,13 +35,6 @@ logger = logging.getLogger(__name__)
 
 ProgressFn = Callable[[str], Awaitable[None]]
 
-# Speaker A is male and B female to match the configured ElevenLabs pair
-# (Ishibashi / Chii-chan), so a listener hears the same casting in both languages.
-EN_VOICE_DEFAULTS = {
-    "edge_tts": ("en-US-AndrewMultilingualNeural", "en-US-AvaMultilingualNeural"),
-    "azure_tts": ("en-US-AndrewMultilingualNeural", "en-US-AvaMultilingualNeural"),
-}
-
 
 class LessonBusy(RuntimeError):
     """Raised when another lesson run already holds the single-flight lock."""
@@ -244,28 +237,6 @@ async def reconcile_pending(chat_id: int | None = None) -> list[Path]:
     return published
 
 
-def _voices_for(provider: str, lang: str) -> dict[str, dict[str, str]]:
-    voices = default_dialogue_voices(provider)
-    if lang == "ja":
-        return voices
-    if provider == "elevenlabs":
-        # ElevenLabs turbo/flash v2.5 are multilingual, so the Japanese voices work
-        # for English too unless a dedicated pair is configured.
-        voice_a = env(f"ELEVENLABS_VOICE_ID_{lang.upper()}")
-        voice_b = env(f"ELEVENLABS_VOICE_ID_{lang.upper()}2") or voice_a
-        if voice_a:
-            voices["A"]["elevenlabs"] = voice_a
-        if voice_b:
-            voices["B"]["elevenlabs"] = voice_b
-        return voices
-    for adapter_key, (default_a, default_b) in EN_VOICE_DEFAULTS.items():
-        if adapter_key in voices["A"] or adapter_key in voices["B"]:
-            prefix = adapter_key.split("_")[0].upper()
-            voices["A"][adapter_key] = env(f"{prefix}_TTS_VOICE_{lang.upper()}_A", default_a) or default_a
-            voices["B"][adapter_key] = env(f"{prefix}_TTS_VOICE_{lang.upper()}_B", default_b) or default_b
-    return voices
-
-
 def already_published(date_str: str, langs: tuple[str, ...]) -> bool:
     """True when every language for this date already has audio on the NAS."""
     target = nas_dir()
@@ -296,7 +267,7 @@ def provider_for(lang: str, override: str | None = None) -> str:
     per_lang = env(f"DAILY_PROVIDER_{lang.upper()}")
     if per_lang:
         return per_lang
-    return env("DEFAULT_TTS_PROVIDER", "elevenlabs") or "elevenlabs"
+    return env("DEFAULT_TTS_PROVIDER", "edge") or "edge"
 
 
 def pause_ms() -> int:
@@ -326,7 +297,7 @@ async def _synthesize(
     script = lesson_to_script(
         lesson,
         lang,
-        _voices_for(provider, lang),
+        default_dialogue_voices(provider, lang),
         pause_ms=pause_ms(),
         # Only ElevenLabs needs the kana crutch; see the lexicon docstring.
         apply_lexicon=provider == "elevenlabs",

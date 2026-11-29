@@ -163,9 +163,11 @@ language → publish audio → submit both to the VideoSRT watch dir → wait fo
 
 ### Telegram Service Flow
 
-[tts_arena/telegram_bot.py](tts_arena/telegram_bot.py) → user sends text → bot prompts for language + dialogue/monologue → [tts_arena/pipeline.py](tts_arena/pipeline.py) `synthesize_user_dialogue()` → `GeminiDialogueNormalizer` converts free-form input to structured `DialogueScript` → `run_dialogue()` with ElevenLabs → MP3 sent back. Each run is isolated under `outputs/service/<timestamp>/`, alongside a `dialogue.json` dump of the normalized script.
+[tts_arena/telegram_bot.py](tts_arena/telegram_bot.py) → user sends text → bot prompts for language + dialogue/monologue → [tts_arena/pipeline.py](tts_arena/pipeline.py) `synthesize_user_dialogue()` → `GeminiDialogueNormalizer` converts free-form input to structured `DialogueScript` → `run_dialogue()` with `DEFAULT_TTS_PROVIDER` (Edge unless set otherwise) → MP3 sent back. Each run is isolated under `outputs/service/<timestamp>/`, alongside a `dialogue.json` dump of the normalized script.
 
-The bot's language choice affects only the Gemini prompt language and the `.{lang}` suffix on the file sent to Telegram and to the VideoSRT watch dir. It does not change voice selection — `default_dialogue_voices()` resolves the same env-configured (Japanese-oriented) voices for every language.
+The bot's language choice drives the Gemini prompt language, the voices (`default_dialogue_voices(provider, language)`), the `language` passed to `run_dialogue()` (ElevenLabs' `language_code`, Azure's SSML locale), and the `.{lang}` suffix on the file sent to Telegram and to the VideoSRT watch dir.
+
+Before synthesis, `strip_parentheticals()` removes `（…）` / `(…)` from every turn, so readings such as 進捗（しんちょく） are never voiced. The Gemini prompt also forbids brackets, but that is only a request, and the non-LLM fallback passes input through verbatim. A turn that is empty afterwards is dropped. `dialogue.json` keeps the unstripped text.
 
 If `ENABLE_GEMINI_DIALOGUE_PARSER=false`, `normalize_without_llm()` in [tts_arena/gemini_normalizer.py](tts_arena/gemini_normalizer.py) handles `A:/B:` lines or plain text as a fallback — note it also loses the LLM-generated `topic_slug` (falls back to the mode name), which in turn changes output filenames and the topic-based voice tuning below.
 
@@ -190,7 +192,7 @@ All env access goes through helpers in [tts_arena/config.py](tts_arena/config.py
 
 ### Dialogue Voice Resolution
 
-Voice per speaker per provider is stored in `DialogueScript.voices: dict[str, dict[str, str]]` — keyed as `voices[speaker][adapter_key]`. `_voice_for()` in `dialogue.py` resolves this; falling back to `"default"` if provider-specific voice is absent. For the Telegram service, `default_dialogue_voices()` in `pipeline.py` reads per-provider env vars (`ELEVENLABS_VOICE_ID` / `ELEVENLABS_VOICE_ID2`, `EDGE_TTS_VOICE_A` / `B`, etc.). Note the dialogue-only `_A` / `_B` env vars are not in `.env.example`; the monologue CLI uses the single-voice vars (`AZURE_TTS_VOICE`, `OPENAI_TTS_VOICE`, …) instead.
+Voice per speaker per provider is stored in `DialogueScript.voices: dict[str, dict[str, str]]` — keyed as `voices[speaker][adapter_key]`. `_voice_for()` in `dialogue.py` resolves this; falling back to `"default"` if provider-specific voice is absent. For the Telegram service and the daily job, `default_dialogue_voices(provider, language)` in `pipeline.py` reads per-provider env vars (`ELEVENLABS_VOICE_ID` / `ELEVENLABS_VOICE_ID2`, `EDGE_TTS_VOICE_A` / `B`, etc.). For Edge and Azure, Japanese uses the unsuffixed `_A` / `_B` vars and every other language uses `{PREFIX}_TTS_VOICE_{LANG}_A` / `_B`, falling back to `MICROSOFT_VOICE_DEFAULTS` (ja / en / zh / ko; any other language gets the English Multilingual pair). ElevenLabs keeps the Japanese voices for other languages unless `ELEVENLABS_VOICE_ID_{LANG}` is set. The monologue CLI uses the single-voice vars (`AZURE_TTS_VOICE`, `OPENAI_TTS_VOICE`, …) instead.
 
 ### Topic-Aware Voice Settings
 
