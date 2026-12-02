@@ -39,7 +39,9 @@ logger = logging.getLogger(__name__)
 
 HELP_TEXT = (
     "シャドーイング素材にしたい文章を送ってください。\n"
-    "その後、言語と形式をボタンで選べます。\n\n"
+    "その後、言語と形式をボタンで選べます。\n"
+    "「原文直读」は AI で書き換えず、送った文章をそのまま読み上げます"
+    "（1行＝1発話、A:/B: で話者指定可、括弧内の読み仮名は読みません）。\n\n"
     "例:\n"
     "A: すみません、この電車は新宿まで行きますか。\n"
     "B: はい、行きます。\n\n"
@@ -65,6 +67,7 @@ LANGUAGES = {
 MODES = {
     "dialogue": "对话",
     "monologue": "独白",
+    "verbatim": "原文直读",
 }
 
 
@@ -152,7 +155,9 @@ async def process_pending_request(update: Update, context: ContextTypes.DEFAULT_
 
     language = context.user_data.get("language", "ja")
     mode = context.user_data.get("mode", "dialogue")
-    status = await message.reply_text("正在整理文本并生成音频...")
+    status = await message.reply_text(
+        "正在按原文生成音频..." if mode == "verbatim" else "正在整理文本并生成音频..."
+    )
     try:
         script, result = await synthesize_user_dialogue(
             user_text,
@@ -368,9 +373,12 @@ def mode_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("对话", callback_data="mode:dialogue"),
-                InlineKeyboardButton("独白", callback_data="mode:monologue"),
-            ]
+                InlineKeyboardButton("对话（AI 整理）", callback_data="mode:dialogue"),
+                InlineKeyboardButton("独白（AI 整理）", callback_data="mode:monologue"),
+            ],
+            [
+                InlineKeyboardButton("原文直读（不改写）", callback_data="mode:verbatim"),
+            ],
         ]
     )
 

@@ -169,6 +169,8 @@ The bot's language choice drives the Gemini prompt language, the voices (`defaul
 
 Before synthesis, `strip_parentheticals()` removes `（…）` / `(…)` from every turn, so readings such as 進捗（しんちょく） are never voiced. The Gemini prompt also forbids brackets, but that is only a request, and the non-LLM fallback passes input through verbatim. A turn that is empty afterwards is dropped. `dialogue.json` keeps the unstripped text.
 
+The mode keyboard offers three choices. `dialogue` and `monologue` go through Gemini, which acts as a shadowing-material editor: it rewrites for naturalness, splits long sentences, and turns a Chinese topic description into new sentences in the chosen language, so the audio is deliberately *not* the typed text. `verbatim` (原文直读) skips Gemini whatever `ENABLE_GEMINI_DIALOGUE_PARSER` says. Its text goes through `normalize_without_llm()`, one turn per line; `A:` / `B:` prefixes pick the speaker, and an unprefixed line continues the previous speaker. Brackets are still stripped. Its `topic_slug` is `verbatim`, so files are named `verbatim_<timestamp>`.
+
 If `ENABLE_GEMINI_DIALOGUE_PARSER=false`, `normalize_without_llm()` in [tts_arena/gemini_normalizer.py](tts_arena/gemini_normalizer.py) handles `A:/B:` lines or plain text as a fallback — note it also loses the LLM-generated `topic_slug` (falls back to the mode name), which in turn changes output filenames and the topic-based voice tuning below.
 
 Alongside that free-text flow, the bot exposes the daily lesson pipeline: `/daily` (rotation

@@ -109,7 +109,9 @@ async def normalize_user_dialogue(
     language: str = "ja",
     mode: str = "dialogue",
 ) -> DialogueScript:
-    if env_bool("ENABLE_GEMINI_DIALOGUE_PARSER", True):
+    # Verbatim never reaches Gemini: the text is voiced as typed, one turn per
+    # line, with nothing rewritten, translated or re-split.
+    if mode != "verbatim" and env_bool("ENABLE_GEMINI_DIALOGUE_PARSER", True):
         api_key = required_env("GEMINI_API_KEY")
         normalizer = GeminiDialogueNormalizer(
             api_key=api_key,

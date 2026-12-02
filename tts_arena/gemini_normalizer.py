@@ -112,7 +112,13 @@ def normalize_without_llm(user_text: str, mode: str = "dialogue") -> DialogueScr
         if match:
             turns.append(DialogueTurn(speaker=match.group(1).upper(), text=match.group(2).strip()))
         else:
-            speaker = "A" if mode == "monologue" else ("A" if len(turns) % 2 == 0 else "B")
+            if mode == "verbatim":
+                # An unprefixed line continues whoever spoke last.
+                speaker = turns[-1].speaker if turns else "A"
+            elif mode == "monologue":
+                speaker = "A"
+            else:
+                speaker = "A" if len(turns) % 2 == 0 else "B"
             turns.append(DialogueTurn(speaker=speaker, text=line))
 
     if not turns:
