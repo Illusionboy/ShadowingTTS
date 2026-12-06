@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime
+from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -17,6 +18,8 @@ from telegram.ext import (
 from .config import env, env_path, load_environment, required_env
 from .daily.generator import GeminiLessonGenerator
 from .daily.job import LessonBusy, LessonSkipped, run_lesson
+from .daily.publish import publish_file
+from .daily.srtgen import segment_srt
 from .daily.scenarios import (
     Scenario,
     adhoc_limit,
@@ -25,8 +28,9 @@ from .daily.scenarios import (
     load_categories,
     load_scenarios,
 )
-from .gemini_normalizer import dialogue_to_json
-from .pipeline import synthesize_user_dialogue
+from .dialogue import DialogueScript
+from .gemini_normalizer import GeminiDialogueNormalizer, dialogue_to_json, has_speaker_prefixes
+from .pipeline import VERBATIM_MODES, strip_parentheticals, synthesize_user_dialogue
 from .subtitle import submit_and_wait
 
 
@@ -40,8 +44,9 @@ logger = logging.getLogger(__name__)
 HELP_TEXT = (
     "シャドーイング素材にしたい文章を送ってください。\n"
     "その後、言語と形式をボタンで選べます。\n"
-    "「原文直读」は AI で書き換えず、送った文章をそのまま読み上げます"
-    "（1行＝1発話、A:/B: で話者指定可、括弧内の読み仮名は読みません）。\n\n"
+    "「独白直读」「对话直读」は AI で書き換えず、送った文章をそのまま読み上げます"
+    "（1行＝1発話、括弧内は読みません、字幕も原文から作ります）。\n"
+    "「对话直读」は行頭の A: / B: で話者を指定します（A 男声・B 女声）。\n\n"
     "例:\n"
     "A: すみません、この電車は新宿まで行きますか。\n"
     "B: はい、行きます。\n\n"
@@ -67,7 +72,8 @@ LANGUAGES = {
 MODES = {
     "dialogue": "对话",
     "monologue": "独白",
-    "verbatim": "原文直读",
+    "verbatim": "独白直读",
+    "verbatim_dialogue": "对话直读",
 }
 
 
@@ -116,7 +122,9 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         context.user_data["language"] = value
         await query.edit_message_text(
             f"语言：{LANGUAGES.get(value, value)}\n请选择形式",
-            reply_markup=mode_keyboard(),
+            reply_markup=mode_keyboard(
+                recommend_dialogue=has_speaker_prefixes(context.user_data.get("pending_text", ""))
+            ),
         )
         return
 
@@ -156,7 +164,7 @@ async def process_pending_request(update: Update, context: ContextTypes.DEFAULT_
     language = context.user_data.get("language", "ja")
     mode = context.user_data.get("mode", "dialogue")
     status = await message.reply_text(
-        "正在按原文生成音频..." if mode == "verbatim" else "正在整理文本并生成音频..."
+        "正在按原文生成音频..." if mode in VERBATIM_MODES else "正在整理文本并生成音频..."
     )
     try:
         script, result = await synthesize_user_dialogue(
@@ -180,7 +188,13 @@ async def process_pending_request(update: Update, context: ContextTypes.DEFAULT_
             await message.reply_audio(audio=audio, filename=audio_filename)
         context.user_data.pop("pending_text", None)
 
-        if _videosrt_configured():
+        if mode in VERBATIM_MODES:
+            asyncio.create_task(
+                _send_script_subtitles(
+                    message, script, result.output_path, result.model_name, language
+                )
+            )
+        elif _videosrt_configured():
             asyncio.create_task(
                 _send_subtitle_when_ready(message, result.output_path, language)
             )
@@ -354,6 +368,59 @@ async def _send_subtitle_when_ready(message, audio_path, language: str) -> None:
         logger.exception("VideoSRT background task failed for %s", audio_path.name)
 
 
+async def _send_script_subtitles(
+    message, script: DialogueScript, audio_path: Path, adapter_name: str, language: str
+) -> None:
+    """Subtitles for the verbatim modes, built from the typed text instead of ASR.
+
+    One cue per line, timed from the synthesized segments: the line as typed
+    (prefix gone, brackets kept), then a Chinese translation when Gemini gives
+    one. The audio and SRT are published to VIDEOSRT_OUT_DIR under the names
+    VideoSRT would have used, so ShadowReader still picks the pair up.
+    """
+    try:
+        lines = [turn.text for turn in script.turns]
+        translations = await _chinese_lines(lines, language)
+        content = await segment_srt(
+            [[line, zh] for line, zh in zip(lines, translations)],
+            output_dir=audio_path.parent,
+            adapter_name=adapter_name,
+            output_format=audio_path.suffix.lstrip("."),
+            pause_ms=script.pause_ms,
+            merged_audio=audio_path,
+        )
+        name = f"{audio_path.stem}.{language}"
+        srt_path = audio_path.parent / f"{name}_bi.srt"
+        srt_path.write_text(content, encoding="utf-8")
+        with srt_path.open("rb") as f:
+            caption = "双语字幕" if any(translations) else "字幕"
+            await message.reply_document(document=f, filename=srt_path.name, caption=caption)
+        out_dir = env_path("VIDEOSRT_OUT_DIR")
+        if out_dir:
+            publish_file(audio_path, out_dir, f"{name}{audio_path.suffix}")
+            publish_file(srt_path, out_dir, srt_path.name)
+    except Exception:
+        logger.exception("Script subtitles failed for %s", audio_path.name)
+
+
+async def _chinese_lines(lines: list[str], language: str) -> list[str]:
+    """Second subtitle line per cue; blanks when Chinese is moot or unavailable."""
+    api_key = env("GEMINI_API_KEY")
+    if language == "zh" or not api_key:
+        return [""] * len(lines)
+    normalizer = GeminiDialogueNormalizer(
+        api_key=api_key,
+        model=env("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash",
+    )
+    try:
+        return await normalizer.translate_to_chinese(
+            [strip_parentheticals(line) for line in lines], language
+        )
+    except Exception:
+        logger.exception("Subtitle translation failed; sending single-language subtitles")
+        return [""] * len(lines)
+
+
 def language_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
@@ -369,18 +436,20 @@ def language_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def mode_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("对话（AI 整理）", callback_data="mode:dialogue"),
-                InlineKeyboardButton("独白（AI 整理）", callback_data="mode:monologue"),
-            ],
-            [
-                InlineKeyboardButton("原文直读（不改写）", callback_data="mode:verbatim"),
-            ],
-        ]
-    )
+def mode_keyboard(recommend_dialogue: bool = False) -> InlineKeyboardMarkup:
+    ai_row = [
+        InlineKeyboardButton("对话（AI 整理）", callback_data="mode:dialogue"),
+        InlineKeyboardButton("独白（AI 整理）", callback_data="mode:monologue"),
+    ]
+    monologue = InlineKeyboardButton("独白直读（不改写）", callback_data="mode:verbatim")
+    if recommend_dialogue:
+        # Every line already carries A:/B:, so the text is a finished script.
+        recommended = InlineKeyboardButton(
+            "对话直读（不改写）· 推荐", callback_data="mode:verbatim_dialogue"
+        )
+        return InlineKeyboardMarkup([[recommended], ai_row, [monologue]])
+    dialogue = InlineKeyboardButton("对话直读（不改写）", callback_data="mode:verbatim_dialogue")
+    return InlineKeyboardMarkup([ai_row, [monologue, dialogue]])
 
 
 async def ensure_authorized(update: Update) -> bool:

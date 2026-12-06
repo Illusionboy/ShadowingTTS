@@ -78,18 +78,33 @@ async def script_srt(
     merged_audio: Path | None = None,
     bilingual: bool = True,
 ) -> str:
-    """Build an SRT from the script we synthesized, not from ASR.
+    """Build an SRT from the lesson script we synthesized, not from ASR."""
+    cues = [
+        [turn.text] + ([turn.text_zh] if bilingual and turn.text_zh else [])
+        for turn in lesson_turns(lesson, lang)
+    ]
+    return await segment_srt(cues, output_dir, adapter_name, output_format, pause_ms, merged_audio)
+
+
+async def segment_srt(
+    cues: list[list[str]],
+    output_dir: Path,
+    adapter_name: str,
+    output_format: str,
+    pause_ms: int,
+    merged_audio: Path | None = None,
+) -> str:
+    """One cue per synthesized segment; `cues[i]` holds the text lines of cue i.
 
     Each turn was synthesized as its own file and concatenated with a fixed
     silence, so the timeline is known exactly. The only unknown is the few
     milliseconds the mp3 encoder adds, which is absorbed by scaling the timeline
     to the merged file's real duration.
     """
-    turns = lesson_turns(lesson, lang)
     segments = find_segments(output_dir, adapter_name, output_format)
-    if len(segments) != len(turns):
+    if len(segments) != len(cues):
         raise SegmentTimingError(
-            f"{len(segments)} segments for {len(turns)} turns in {output_dir}"
+            f"{len(segments)} segments for {len(cues)} turns in {output_dir}"
         )
 
     durations = [await probe_duration(path) for path in segments]
@@ -111,12 +126,9 @@ async def script_srt(
 
     lines: list[tuple[float, float, list[str]]] = []
     cursor = 0.0
-    for turn, duration in zip(turns, durations):
+    for texts, duration in zip(cues, durations):
         start = cursor * scale
         end = (cursor + duration) * scale
-        texts = [turn.text]
-        if bilingual and turn.text_zh:
-            texts.append(turn.text_zh)
         lines.append((start, end, texts))
         cursor += duration + pause
     return build_srt(lines)

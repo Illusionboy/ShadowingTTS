@@ -103,7 +103,7 @@ Failure isolation differs by path: the arena catches per-adapter exceptions in `
 
 The filename contract is load-bearing: VideoSRT reads the language from the submitted filename and **keeps** it on its own outputs, so `dialogue.ja.mp3` produces `dialogue.ja_bi.srt` (ShadowReader classifies by that suffix). `wait_for_subtitle()` polls that name first and the lang-stripped `dialogue_bi.srt` second, so either side can be upgraded independently. Changing the naming on both sides at once silently breaks subtitle delivery — the poll just times out. The interface is documented in [forTTS/SUBTITLE_INTERFACE.md](forTTS/SUBTITLE_INTERFACE.md) — that directory holds the VideoSRT-side reference docs, and `forTTS.bak/` is a gitignored snapshot.
 
-The Telegram bot calls `submit_and_wait` as an `asyncio.create_task` background task after sending audio, so audio delivery is never blocked on subtitles. If either `VIDEOSRT_WATCH_DIR` or `VIDEOSRT_OUT_DIR` is empty, the feature is silently skipped. VideoSRT itself runs as an independent process (`python master_multiprcs.py`) on the GPU host monitoring the watch directory.
+The Telegram bot calls `submit_and_wait` as an `asyncio.create_task` background task after sending audio, so audio delivery is never blocked on subtitles. Only the two AI-edited modes do this; the verbatim modes build their subtitles from the script (see Telegram Service Flow). If either `VIDEOSRT_WATCH_DIR` or `VIDEOSRT_OUT_DIR` is empty, the feature is silently skipped. VideoSRT itself runs as an independent process (`python master_multiprcs.py`) on the GPU host monitoring the watch directory.
 
 ### Daily Lesson Pipeline (tts_arena/daily/)
 
@@ -169,7 +169,14 @@ The bot's language choice drives the Gemini prompt language, the voices (`defaul
 
 Before synthesis, `strip_parentheticals()` removes `（…）` / `(…)` from every turn, so readings such as 進捗（しんちょく） are never voiced. The Gemini prompt also forbids brackets, but that is only a request, and the non-LLM fallback passes input through verbatim. A turn that is empty afterwards is dropped. `dialogue.json` keeps the unstripped text.
 
-The mode keyboard offers three choices. `dialogue` and `monologue` go through Gemini, which acts as a shadowing-material editor: it rewrites for naturalness, splits long sentences, and turns a Chinese topic description into new sentences in the chosen language, so the audio is deliberately *not* the typed text. `verbatim` (原文直读) skips Gemini whatever `ENABLE_GEMINI_DIALOGUE_PARSER` says. Its text goes through `normalize_without_llm()`, one turn per line; `A:` / `B:` prefixes pick the speaker, and an unprefixed line continues the previous speaker. Brackets are still stripped. Its `topic_slug` is `verbatim`, so files are named `verbatim_<timestamp>`.
+The mode keyboard offers four choices. `dialogue` and `monologue` go through Gemini, which acts as a shadowing-material editor: it rewrites for naturalness, splits long sentences, and turns a Chinese topic description into new sentences in the chosen language, so the audio is deliberately *not* the typed text. The two `VERBATIM_MODES` skip Gemini whatever `ENABLE_GEMINI_DIALOGUE_PARSER` says. Their text goes through `normalize_without_llm()`, one turn per line, and brackets are still stripped:
+
+- `verbatim_dialogue` (对话直读): an `A:` / `B:` prefix (`SPEAKER_PREFIX`) picks the speaker, and an unprefixed line continues the previous speaker. When `has_speaker_prefixes()` sees a prefix on every line, `mode_keyboard()` lists this button first and marks it 推荐.
+- `verbatim` (独白直读): one voice. A prefix is dropped but does not switch speakers.
+
+A bare `A:` line is skipped in every mode. The `topic_slug` is the mode name, so files are named `verbatim_dialogue_<timestamp>` / `verbatim_<timestamp>`.
+
+The verbatim modes do **not** use the VideoSRT round trip. `_send_script_subtitles()` builds the SRT from the typed text with `segment_srt()` (shared with the daily job's `script_srt()`). There is one cue per line: line 1 is the text minus the prefix, with brackets kept; line 2 is a Chinese translation from `GeminiDialogueNormalizer.translate_to_chinese()`, omitted for `zh`, or when the call fails. It then publishes `{stem}.{lang}.mp3` and `{stem}.{lang}_bi.srt` to `VIDEOSRT_OUT_DIR` itself, under the names VideoSRT would have used, so ShadowReader sees no difference. That is why `synthesize_user_dialogue()` returns a script whose turns line up one-to-one with the synthesized segments.
 
 [skills/telegram-dialogue/SKILL.md](skills/telegram-dialogue/SKILL.md) spells out this input contract for an external agent that writes dialogues for the bot. Update it whenever the verbatim parsing, bracket stripping, voice casting or `TELEGRAM_MAX_TEXT_LENGTH` changes.
 

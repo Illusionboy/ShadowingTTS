@@ -26,6 +26,12 @@ class NormalizedDialogue(BaseModel):
     turns: list[NormalizedTurn] = Field(description="Two-person dialogue turns.")
 
 
+class LineTranslations(BaseModel):
+    lines: list[str] = Field(
+        description="One Simplified Chinese translation per input line, in the same order."
+    )
+
+
 class GeminiDialogueNormalizer:
     def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
         self.api_key = api_key
@@ -84,6 +90,36 @@ class GeminiDialogueNormalizer:
             topic_slug=_sanitize_slug(parsed.topic_slug),
         )
 
+    async def translate_to_chinese(self, lines: list[str], language: str = "ja") -> list[str]:
+        """Line-for-line Chinese for the second subtitle line of the verbatim modes."""
+        return await asyncio.to_thread(self._sync_translate, lines, language)
+
+    def _sync_translate(self, lines: list[str], language: str) -> list[str]:
+        from google import genai
+
+        client = genai.Client(api_key=self.api_key)
+        numbered = "\n".join(f"{index}. {line}" for index, line in enumerate(lines, start=1))
+        prompt = (
+            f"次の{language_label(language)}の各行を、自然な簡体字中国語に翻訳してください。\n"
+            f"入力は{len(lines)}行です。同じ順序で、ちょうど{len(lines)}個の訳を返してください。"
+            "行の結合・分割、番号、注釈は付けないこと。\n\n"
+            f"{numbered}"
+        )
+        response = client.models.generate_content(
+            model=self.model,
+            contents=prompt,
+            config={
+                "response_mime_type": "application/json",
+                "response_schema": LineTranslations,
+            },
+        )
+        parsed = response.parsed
+        if parsed is None:
+            parsed = LineTranslations.model_validate_json(response.text)
+        if len(parsed.lines) != len(lines):
+            raise ValueError(f"{len(parsed.lines)} translations for {len(lines)} lines")
+        return [re.sub(r"^\d+[.．、]\s*", "", line).strip() for line in parsed.lines]
+
 
 def language_label(language: str) -> str:
     labels = {
@@ -101,21 +137,40 @@ def _sanitize_slug(raw: str) -> str:
     return slug.strip("_")[:30] or "dialogue"
 
 
+# Half-width A/B in either case, a half- or full-width colon, no space before it.
+# Full-width Ａ, "A :" and names such as "田中:" are deliberately not prefixes.
+SPEAKER_PREFIX = re.compile(r"^([ABab])[:：]\s*(.*)$")
+
+
+def has_speaker_prefixes(text: str) -> bool:
+    """True when every non-blank line starts with an A:/B: prefix."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return bool(lines) and all(SPEAKER_PREFIX.match(line) for line in lines)
+
+
 def normalize_without_llm(user_text: str, mode: str = "dialogue") -> DialogueScript:
-    """Small fallback parser for A:/B: scripts and plain text."""
+    """Small fallback parser for A:/B: scripts and plain text.
+
+    Also the whole parser for the two verbatim modes: `verbatim_dialogue` takes
+    the speaker from the prefix and lets an unprefixed line continue the previous
+    speaker; `verbatim` has one voice, so a prefix is dropped but switches nothing.
+    """
     turns: list[DialogueTurn] = []
     for raw_line in user_text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        match = re.match(r"^([ABab])[:：]\s*(.+)$", line)
+        match = SPEAKER_PREFIX.match(line)
         if match:
-            turns.append(DialogueTurn(speaker=match.group(1).upper(), text=match.group(2).strip()))
+            text = match.group(2).strip()
+            if not text:
+                continue  # a bare "A:" has nothing to voice
+            speaker = "A" if mode == "verbatim" else match.group(1).upper()
+            turns.append(DialogueTurn(speaker=speaker, text=text))
         else:
-            if mode == "verbatim":
-                # An unprefixed line continues whoever spoke last.
+            if mode == "verbatim_dialogue":
                 speaker = turns[-1].speaker if turns else "A"
-            elif mode == "monologue":
+            elif mode in ("monologue", "verbatim"):
                 speaker = "A"
             else:
                 speaker = "A" if len(turns) % 2 == 0 else "B"

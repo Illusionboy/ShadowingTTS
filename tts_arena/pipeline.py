@@ -104,14 +104,18 @@ def default_dialogue_voices(provider: str, language: str = "ja") -> dict[str, di
     return voices
 
 
+# 独白直读 (one voice) and 对话直读 (A/B voices). Neither reaches Gemini: the text
+# is voiced as typed, one turn per line, with nothing rewritten, translated or
+# re-split.
+VERBATIM_MODES = ("verbatim", "verbatim_dialogue")
+
+
 async def normalize_user_dialogue(
     user_text: str,
     language: str = "ja",
     mode: str = "dialogue",
 ) -> DialogueScript:
-    # Verbatim never reaches Gemini: the text is voiced as typed, one turn per
-    # line, with nothing rewritten, translated or re-split.
-    if mode != "verbatim" and env_bool("ENABLE_GEMINI_DIALOGUE_PARSER", True):
+    if mode not in VERBATIM_MODES and env_bool("ENABLE_GEMINI_DIALOGUE_PARSER", True):
         api_key = required_env("GEMINI_API_KEY")
         normalizer = GeminiDialogueNormalizer(
             api_key=api_key,
@@ -147,12 +151,21 @@ async def synthesize_user_dialogue(
     output_root = output_root or env_path("SERVICE_OUTPUT_DIR", "outputs/service") or Path("outputs/service")
 
     script = await normalize_user_dialogue(user_text, language=language, mode=mode)
-    script = replace(script, voices=default_dialogue_voices(provider, language))
     # The Gemini prompt already forbids brackets, but that is only a request, and
     # the non-LLM fallback passes input through verbatim. Strip them here so a
-    # reading aid is never voiced; dialogue.json keeps the text as normalized.
-    spoken = [replace(turn, text=strip_parentheticals(turn.text)) for turn in script.turns]
-    tts_script = replace(script, turns=[turn for turn in spoken if turn.text])
+    # reading aid is never voiced. A turn with nothing left is dropped from both
+    # scripts, so the returned one (brackets kept, also written to dialogue.json)
+    # lines up one-to-one with the synthesized segments; the verbatim subtitles
+    # rely on that.
+    script = replace(
+        script,
+        voices=default_dialogue_voices(provider, language),
+        turns=[turn for turn in script.turns if strip_parentheticals(turn.text)],
+    )
+    tts_script = replace(
+        script,
+        turns=[replace(turn, text=strip_parentheticals(turn.text)) for turn in script.turns],
+    )
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output_stem = f"{script.topic_slug}_{ts}"
