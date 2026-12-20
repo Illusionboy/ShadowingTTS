@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -18,6 +19,7 @@ from telegram.ext import (
 from .config import env, env_path, load_environment, required_env
 from .daily.generator import GeminiLessonGenerator
 from .daily.job import LessonBusy, LessonSkipped, run_lesson
+from .daily.notify import TELEGRAM_TIMEOUTS
 from .daily.publish import publish_file
 from .daily.srtgen import segment_srt
 from .daily.scenarios import (
@@ -185,7 +187,14 @@ async def process_pending_request(update: Update, context: ContextTypes.DEFAULT_
             )
         audio_filename = f"{result.output_path.stem}.{language}{result.output_path.suffix}"
         with result.output_path.open("rb") as audio:
-            await message.reply_audio(audio=audio, filename=audio_filename)
+            try:
+                await message.reply_audio(audio=audio, filename=audio_filename)
+            except TimedOut:
+                # Usually the upload finished and only Telegram's reply was late,
+                # so the audio has arrived. Re-sending could duplicate it, and
+                # aborting would also skip the subtitles and the NAS publish.
+                logger.warning("Audio upload timed out: %s", audio_filename)
+                await status.edit_text("音频上传超时，可能已经送达；字幕和 NAS 同步照常进行。")
         context.user_data.pop("pending_text", None)
 
         if mode in VERBATIM_MODES:
@@ -392,13 +401,15 @@ async def _send_script_subtitles(
         name = f"{audio_path.stem}.{language}"
         srt_path = audio_path.parent / f"{name}_bi.srt"
         srt_path.write_text(content, encoding="utf-8")
-        with srt_path.open("rb") as f:
-            caption = "双语字幕" if any(translations) else "字幕"
-            await message.reply_document(document=f, filename=srt_path.name, caption=caption)
+        # Publish before the Telegram send, so a failed upload cannot keep the
+        # pair away from ShadowReader.
         out_dir = env_path("VIDEOSRT_OUT_DIR")
         if out_dir:
             publish_file(audio_path, out_dir, f"{name}{audio_path.suffix}")
             publish_file(srt_path, out_dir, srt_path.name)
+        with srt_path.open("rb") as f:
+            caption = "双语字幕" if any(translations) else "字幕"
+            await message.reply_document(document=f, filename=srt_path.name, caption=caption)
     except Exception:
         logger.exception("Script subtitles failed for %s", audio_path.name)
 
@@ -501,7 +512,15 @@ def telegram_debug_reply_json() -> bool:
 def main() -> None:
     load_environment()
     token = required_env("TELEGRAM_BOT_TOKEN")
-    app = Application.builder().token(token).build()
+    app = (
+        Application.builder()
+        .token(token)
+        .connect_timeout(TELEGRAM_TIMEOUTS["connect_timeout"])
+        .read_timeout(TELEGRAM_TIMEOUTS["read_timeout"])
+        .write_timeout(TELEGRAM_TIMEOUTS["write_timeout"])
+        .media_write_timeout(TELEGRAM_TIMEOUTS["media_write_timeout"])
+        .build()
+    )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", start))
     app.add_handler(CommandHandler("daily", daily_command))

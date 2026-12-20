@@ -7,6 +7,18 @@ from ..config import env
 
 logger = logging.getLogger(__name__)
 
+# python-telegram-bot defaults to a 5 s read timeout and a 20 s window for a
+# media upload. A 2.6 MB mp3 (two minutes of speech) took about 10 s to upload
+# from the GPU host and Telegram then took over 5 s to acknowledge it, which
+# surfaced as TimedOut although the upload itself had gone through. Shared by
+# the bot's Application and the daily push below.
+TELEGRAM_TIMEOUTS = {
+    "connect_timeout": 15.0,
+    "read_timeout": 60.0,
+    "write_timeout": 30.0,
+    "media_write_timeout": 300.0,
+}
+
 
 def default_chat_id() -> int | None:
     raw = env("DAILY_PUSH_CHAT_ID") or ""
@@ -28,11 +40,12 @@ def default_chat_id() -> int | None:
 
 def _bot():
     from telegram import Bot
+    from telegram.request import HTTPXRequest
 
     token = env("TELEGRAM_BOT_TOKEN")
     if not token:
         return None
-    return Bot(token=token)
+    return Bot(token=token, request=HTTPXRequest(**TELEGRAM_TIMEOUTS))
 
 
 async def send_text(text: str, chat_id: int | None = None) -> None:

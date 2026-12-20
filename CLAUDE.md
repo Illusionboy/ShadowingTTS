@@ -193,6 +193,8 @@ message; they take 5–20 minutes and must never block the polling loop.
 
 The bot's handlers swallow all exceptions and reply with a generic Chinese error message; real causes only reach the log via `logger.exception`. When debugging a service failure, read the log, not the chat.
 
+Both the bot's `Application` and the daily push in [daily/notify.py](tts_arena/daily/notify.py) use the longer `TELEGRAM_TIMEOUTS` defined there. The library defaults, a 5 s read and a 20 s media upload, timed out on a two-minute mp3. A `TimedOut` on the reply audio is logged and the run carries on: the file has usually arrived, and the subtitles and NAS publish still have to happen. The verbatim path publishes to `VIDEOSRT_OUT_DIR` before it sends the SRT to Telegram, for the same reason.
+
 `TELEGRAM_ALLOWED_USER_IDS` empty means *everyone* is allowed (warn-only) — fine locally, not in deployment.
 
 ### Configuration
